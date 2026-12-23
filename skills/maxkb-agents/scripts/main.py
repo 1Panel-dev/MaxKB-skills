@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""列出 MaxKB 已发布智能体，或向指定智能体提问。"""
+"""列出 MaxKB v2 / v3 已发布智能体，或向指定智能体提问。单独运行 version 查看所选接口版本。"""
 
 import argparse
 from http.client import HTTPException
@@ -18,13 +18,15 @@ ENV_KEYS = (
     "MAXKB_DOMAIN",
     "MAXKB_API_PREFIX",
     "MAXKB_WORKSPACE_ID",
+    "MAXKB_VERSION",
     "MAXKB_TOKEN",
     "MAXKB_USERNAME",
     "MAXKB_PASSWORD",
 )
+VERSIONS = ("auto", "v2", "v3")
 
 
-def load_settings(env_file):
+def load_settings(env_file, maxkb_version=None):
     """Read only this installation's settings, without mutating the host environment."""
     values = {}
     if env_file.is_file():
@@ -36,6 +38,8 @@ def load_settings(env_file):
                     value = value[1:-1]
                 values[name] = value
     values.update({key: os.environ[key] for key in ENV_KEYS if key in os.environ})
+    if maxkb_version is not None:
+        values["MAXKB_VERSION"] = maxkb_version
     return values
 
 
@@ -92,7 +96,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class Client:
-    def __init__(self, settings):
+    def __init__(self, settings, *, version_only=False):
         domain = settings.get("MAXKB_DOMAIN", "").rstrip("/")
         prefix = settings.get("MAXKB_API_PREFIX", "/admin").strip("/")
         try:
@@ -111,14 +115,35 @@ class Client:
         workspace = resource_id(settings.get("MAXKB_WORKSPACE_ID", "default"))
         self.admin = domain + ("/" + prefix if prefix else "") + "/api"
         self.applications = self.admin + "/workspace/" + workspace + "/application"
-        self.chat = domain + "/chat/api"
+        selected = settings.get("MAXKB_VERSION", "auto").strip().lower()
+        if selected not in VERSIONS:
+            raise RuntimeError("MAXKB_VERSION 仅支持 auto、v2 或 v3")
         self.opener = build_opener(NoRedirect())
         username, password = settings.get("MAXKB_USERNAME"), settings.get("MAXKB_PASSWORD")
-        if username and password:
+        self.token = None
+        if not version_only and not (username and password):
+            self.token = required_text(settings.get("MAXKB_TOKEN"), "MAXKB_TOKEN 或用户名和密码")
+        # Resolve once, before any login, credential-bearing request or session creation.
+        self.version_source = "profile" if selected == "auto" else "override"
+        self.version = self.detect_version() if selected == "auto" else selected
+        self.chat = domain + ("/chat/api/v3" if self.version == "v3" else "/chat/api")
+        if not version_only and username and password:
             login = self.request(self.admin + "/user/login", body={"username": username, "password": password})
             self.token = required_text(login.get("token") if isinstance(login, dict) else None, "登录令牌")
-        else:
-            self.token = required_text(settings.get("MAXKB_TOKEN"), "MAXKB_TOKEN 或用户名和密码")
+
+    def detect_version(self):
+        try:
+            profile = self.request(self.admin + "/profile")
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"无法通过 GET /profile 识别 MaxKB 版本。{exc}。确认版本后可设置 MAXKB_VERSION=v2 或 v3"
+            ) from exc
+        raw = profile.get("version") if isinstance(profile, dict) else None
+        # Release images may append an edition, -lts, -dev or build details.
+        match = re.match(r"^v?([23])(?:[.]\d+)*(?=$|[-+\s(])", raw.strip(), re.I) if isinstance(raw, str) else None
+        if not match:
+            raise RuntimeError("无法识别 GET /profile 返回的 MaxKB 版本。确认版本后可设置 MAXKB_VERSION=v2 或 v3")
+        return "v" + match[1]
 
     def request(self, url, *, token=None, body=None, stream=False):
         headers = {"Accept": "text/event-stream" if stream else "application/json"}
@@ -174,34 +199,42 @@ class Client:
         return agents
 
     def ask(self, agent_id, question):
-        data = self.request(f"{self.applications}/{resource_id(agent_id)}/access_token", token=self.token)
+        agent_id = resource_id(agent_id)
+        data = self.request(f"{self.applications}/{agent_id}/access_token", token=self.token)
         access = required_text(data.get("access_token") if isinstance(data, dict) else None, "智能体访问令牌")
         # Never send the management token to anonymous authentication or chat endpoints.
         token = required_text(self.request(self.chat + "/auth/anonymous", body={"access_token": access}), "对话令牌")
-        chat_id = resource_id(self.request(self.chat + "/open", token=token))
+        root = f"{self.chat}/application/{agent_id}" if self.version == "v3" else self.chat
+        chat_id = resource_id(self.request(root + "/open", token=token))
+        if self.version == "v3":
+            url = f"{root}/chat/{chat_id}/chat_message"
+            message = {"content": question}
+        else:
+            url = f"{root}/chat_message/{chat_id}"
+            message = question
         return self.request(
-            self.chat + "/chat_message/" + chat_id,
+            url,
             token=token,
-            body={"message": question, "re_chat": False, "stream": True},
+            body={"message": message, "re_chat": False, "stream": True},
             stream=True,
         )
 
 
-def list_agents(*, env_file=ENV_FILE, limit=None) -> str:
+def list_agents(*, env_file=ENV_FILE, limit=None, maxkb_version=None) -> str:
     """Keep the legacy array or return a counted preview of published agents."""
     if limit is not None and limit < 0:
         raise RuntimeError("--limit 不能小于 0")
-    agents = Client(load_settings(env_file)).published_agents(allow_empty=limit is not None)
+    agents = Client(load_settings(env_file, maxkb_version)).published_agents(allow_empty=limit is not None)
     if limit is not None:
         return json.dumps({"total": len(agents), "names": [a["name"] for a in agents[:limit]]}, ensure_ascii=False)
     return json.dumps([{"name": a["name"], "desc": a["desc"]} for a in agents], ensure_ascii=False)
 
 
-def chat_to_agent(question: str, agent_name: str, *, env_file=ENV_FILE) -> str:
+def chat_to_agent(question: str, agent_name: str, *, env_file=ENV_FILE, maxkb_version=None) -> str:
     """Return a JSON object containing the selected name and the agent's answer."""
     if not question.strip() or not agent_name.strip():
         raise RuntimeError("请提供问题和智能体名称")
-    client = Client(load_settings(env_file))
+    client = Client(load_settings(env_file, maxkb_version))
     agents = client.published_agents()
     matches = [a for a in agents if a["name"] == agent_name]
     if not matches:
@@ -217,16 +250,21 @@ def main(argv=None, *, env_file=ENV_FILE):
     parser.add_argument("question", nargs="?", help="发送给智能体的问题")
     parser.add_argument("agent_name", nargs="?", help="已发布智能体的完整名称")
     parser.add_argument("--limit", type=int, metavar="N", help="返回已发布总数和前 N 个名称，0 表示只查总数")
+    parser.add_argument("--maxkb-version", "--version", choices=VERSIONS, help="临时覆盖 MAXKB_VERSION，默认 auto")
     args = parser.parse_args(argv)
     if args.limit is not None and args.question is not None:
         parser.error("--limit 仅用于查询列表，不能与对话参数同时使用")
-    if args.question is not None and args.agent_name is None:
+    version_only = args.question == "version" and args.agent_name is None
+    if args.question is not None and args.agent_name is None and not version_only:
         parser.error("请同时提供问题和智能体名称，或不传参数以列出智能体")
     try:
-        if args.question is None:
-            print(list_agents(env_file=env_file, limit=args.limit))
+        if version_only:
+            client = Client(load_settings(env_file, args.maxkb_version), version_only=True)
+            print(json.dumps({"ok": True, "data": {"version": client.version, "source": client.version_source}}))
+        elif args.question is None:
+            print(list_agents(env_file=env_file, limit=args.limit, maxkb_version=args.maxkb_version))
         else:
-            print(chat_to_agent(args.question, args.agent_name, env_file=env_file))
+            print(chat_to_agent(args.question, args.agent_name, env_file=env_file, maxkb_version=args.maxkb_version))
         return 0
     except RuntimeError as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)

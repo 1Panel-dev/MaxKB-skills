@@ -68,8 +68,17 @@ class PackageTests(unittest.TestCase):
                     check=True,
                 )
                 self.assertTrue(result.stdout)
-                if name == "maxkb-knowledge-maintenance":
-                    shutil.copyfile(installed / ".env.example", installed / ".env")
+                shutil.copyfile(installed / ".env.example", installed / ".env")
+                if name == "maxkb-agents":
+                    result = subprocess.run(
+                        [sys.executable, "-B", str(script), "--maxkb-version", "v3", "version"],
+                        cwd=self.work,
+                        env=env,
+                        capture_output=True,
+                        check=True,
+                    )
+                    self.assertEqual(json.loads(result.stdout)["data"], {"version": "v3", "source": "override"})
+                else:
                     result = subprocess.run(
                         [
                             sys.executable,

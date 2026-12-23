@@ -4,7 +4,7 @@
 
 | 技能 | 适合的任务 | 运行环境 |
 | --- | --- | --- |
-| [maxkb-agents](skills/maxkb-agents/SKILL.md) | 列出已发布的智能体，按名称对话，或让宿主选出合适的智能体 | Python 3.7+，MaxKB 管理 API 和匿名对话接口 |
+| [maxkb-agents](skills/maxkb-agents/SKILL.md) | 自动识别 v2 和 v3，列出已发布的智能体，按名称对话，或让宿主选出合适的智能体 | Python 3.7+，MaxKB 管理 API 和匿名对话接口 |
 | [maxkb-knowledge-maintenance](skills/maxkb-knowledge-maintenance/SKILL.md) | 自动识别 v2 和 v3，导入文档、维护知识库与段落、重试向量任务、验证检索。v3 支持独立图片 | Python 3.10+，支持 User Key 的 MaxKB 管理端 |
 
 ## 安装
@@ -38,14 +38,24 @@ python3 scripts/package_skills.py
 在相应的技能目录中将 `.env.example` 复制为 `.env`，用本机的纯文本编辑器填写。已有配置时请保留原文件。
 每行写一组 `KEY=value`，支持成对的单引号或双引号，不展开变量，不在行尾添加注释。
 
+### 自动识别 MaxKB 版本
+
+两个技能默认使用 `MAXKB_VERSION=auto`，旧配置无需改动。每次调用先向管理端发送一次不带凭据的 `GET /profile`。无法识别时停止，不会改用另一版本重试。
+
+已确认服务端版本时可在相应技能的 `.env` 中设置 `MAXKB_VERSION=v2` 或 `MAXKB_VERSION=v3` 跳过探测。版本选择的优先级依次为 `--maxkb-version`、进程环境变量、本地配置文件、默认值。若两个技能连接不同实例，避免全局指定版本。
+
+两个入口均可单独运行 `version`，结果中的 `data.version` 为所选主版本，`data.source` 为 `profile`（自动识别）或 `override`（手动指定）。使用 `--maxkb-version auto version` 可忽略固定配置重新探测。
+
 ### 智能体对话
 
 [智能体配置模板](skills/maxkb-agents/.env.example) 中，`MAXKB_DOMAIN` 填域名及协议，`MAXKB_WORKSPACE_ID` 默认是 `default`。
 填写 `MAXKB_TOKEN`，或使用服务端支持的用户名密码登录。若 `MAXKB_USERNAME` 和 `MAXKB_PASSWORD` 均有值，优先登录获取令牌。
-`MAXKB_API_PREFIX` 只影响管理路径。默认值 `/admin` 对应 `/admin/api`，留空对应 `/api`，填写 `/team/mk` 对应 `/team/mk/api`。对话使用 `/chat/api`。
+`MAXKB_API_PREFIX` 只影响管理路径。默认值 `/admin` 对应 `/admin/api`，留空对应 `/api`，填写 `/team/mk` 对应 `/team/mk/api`。
+v2 使用 `/chat/api` 并发送文本消息。v3 使用 `/chat/api/v3` 下带智能体 ID 的会话接口，问题文本放在 `message.content`。两种版本都用同一条命令。
 
 ```bash
 cd skills/maxkb-agents
+python3 scripts/main.py version
 python3 scripts/main.py
 python3 scripts/main.py --limit 3
 python3 scripts/main.py -- "如何修改发票抬头？" "客服助手"
@@ -54,12 +64,12 @@ python3 scripts/main.py -- "如何修改发票抬头？" "客服助手"
 无参数时返回包含 `name`、`desc` 的已发布智能体列表。用 `--limit N` 直接返回已发布智能体总数 `total` 和前 N 个名称 `names`，仅统计时用 `--limit 0`。同名智能体分别计数。
 
 指定问题和名称时，脚本精确匹配唯一的已发布智能体，取得访问凭据并新建一次匿名会话，返回 `agent_name` 和 `answer`。无匹配或重名时不会发送问题。智能体必须允许匿名对话。
+如需临时固定版本，可执行 `python3 scripts/main.py --maxkb-version v3 --limit 3`。旧入口的 `list_agents` 和 `chat_to_agent` 也支持可选的关键字参数 `maxkb_version`。
 
 ### 知识库维护
 
 [知识库配置模板](skills/maxkb-knowledge-maintenance/.env.example) 使用完整管理 API 地址 `MAXKB_API_BASE` 和 `user-` 开头的 `MAXKB_USER_API_KEY`。
 填写 `MAXKB_WORKSPACE_ID` 及可选的默认库 `MAXKB_KNOWLEDGE_ID` 后，可从仓库根目录进入该技能执行下面的命令。
-旧配置无需改动。默认 `MAXKB_VERSION=auto` 通过只读的 `GET /profile` 识别 v2 或 v3。无法识别时在写入前停止。已确认服务端版本的用户可设置 `MAXKB_VERSION=v2` 或 `MAXKB_VERSION=v3`，也可用 `--maxkb-version v2` 临时指定。
 
 ```bash
 cd skills/maxkb-knowledge-maintenance
