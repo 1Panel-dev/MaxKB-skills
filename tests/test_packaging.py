@@ -16,7 +16,14 @@ from scripts.package_skills import package
 ROOT = Path(__file__).resolve().parents[1]
 ENTRIES = {
     "maxkb-agents": ("scripts/main.py",),
-    "maxkb-knowledge-maintenance": ("scripts/maxkb_knowledge.py", "references/api.md"),
+    "maxkb-knowledge-maintenance": (
+        "scripts/maxkb_knowledge.py",
+        "scripts/client.py",
+        "scripts/adapters/__init__.py",
+        "scripts/adapters/v2.py",
+        "scripts/adapters/v3.py",
+        "references/api.md",
+    ),
 }
 
 

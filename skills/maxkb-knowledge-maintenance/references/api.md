@@ -2,28 +2,43 @@
 
 以下接口面向 MaxKB 管理端。User Key 继承用户权限，默认知识库 ID 仅用于选择目标，无法限制服务端权限。
 
+## 版本选择
+
+适配依据为 MaxKB v2.10.11-lts 和 v3.0.0 的管理接口。目标环境需要支持 User Key。版本号只决定请求方式，账号权限、许可和具体版本提供的功能仍由服务端决定。
+
+- `MAXKB_VERSION=auto` 为默认值。每次联网运行只用一次不带密钥的 `GET /profile`，根据 `data.version` 选择接口，支持 `v2.10.11-lts`、`v3.0.1-dev` 和带构建信息的版本号。无法识别时停止，不尝试写入。
+- `python3 scripts/maxkb_knowledge.py version` 返回 `data.version` 和 `data.source`。`profile` 表示自动识别，`override` 表示使用指定值。指定值会跳过探测，不能用来验证服务端实际版本。
+- 单次指定时用 `python3 scripts/maxkb_knowledge.py --maxkb-version v2 knowledge list`。优先级从高到低为命令行、环境变量、本技能的 `.env`、默认值。指定 `auto` 可临时恢复自动识别。
+- `--dry-run` 完全离线。自动模式下本地文件的两套计划分别在 `variants.v2` 和 `variants.v3`，指定版本后只列出相应的 `steps`。`requires_version` 表示该操作对版本的要求。
+
+## 接口清单
+
 下表 `W` = `/workspace/{workspace_id}/knowledge`，`K` = `W/{knowledge_id}`，
 `D` = `K/document/{document_id}`，`P` = `D/paragraph/{paragraph_id}`。所有路径都接在 `MAXKB_API_BASE` 后。
 
 | 命令 | HTTP 路径 | 参数 |
 | --- | --- | --- |
+| `version` | GET /profile | 仅自动模式请求，无需 User Key |
 | `knowledge list` | GET W | 可选 `--name`、`--folder-id`。返回目录/知识库列表 |
 | `knowledge models` | GET /workspace/{workspace_id}/model_list?model_type=EMBEDDING | 返回共享和工作空间向量模型摘要，`source` 分别为 shared、workspace |
 | `knowledge get` | GET K | 返回权限允许查看的详情 |
 | `knowledge create` | POST W/base | `--input` 传入 name、folder_id、embedding_model_id。可选 desc |
 | `knowledge update` | PUT K | `--input` 传入 name、desc 的所需子集 |
 | `knowledge delete` | DELETE K | 删除知识库及关联内容 |
-| `knowledge hit-test` | POST K/hit_test | `--query` 和 `--image-file-id` 至少提供一个，可选 `--top-number`、`--similarity`、`--mode` |
+| `knowledge hit-test` | POST K/hit_test | 文本用 `--query`，v3 可传 `--image-file-id`，至少提供一个，可选 `--top-number`、`--similarity`、`--mode` |
 | `document list` | GET K/document/{page}/{page_size} | 普通文档，默认第 1 页，每页 50 条，可选 `--name` |
-| `image list` | GET K/document/{page}/{page_size}?resource_type=image | 图片文档，可选 `--name`、`--page`、`--page-size` |
-| `image preview` | POST K/document/image/preview | `--file-id` 或 `--input`，支持 file_id_list、doc_strategy |
-| `image import` | PUT K/document/image/batch_create | `--file-id` 或 `--input`，支持 file_id_list、doc_strategy、preview_list |
+| `image list`（v3） | GET K/document/{page}/{page_size}?resource_type=image | 图片文档，可选 `--name`、`--page`、`--page-size` |
+| `image preview`（v3） | POST K/document/image/preview | `--file-id` 或 `--input`，支持 file_id_list、doc_strategy |
+| `image import`（v3） | PUT K/document/image/batch_create | `--file-id` 或 `--input`，支持 file_id_list、doc_strategy、preview_list |
 | `document get` | GET D | `--id` |
-| `document create` | POST K/document | `--input` 传入 name。可选 paragraphs、doc_strategy |
+| `document create` | POST K/document | `--input` 传入 name。可选 paragraphs，v3 还支持 doc_strategy |
 | `document update` | PUT D | `--id`，用 `--input` 传入 name、is_active、hit_handling_method、directly_return_similarity 的所需子集 |
 | `document delete` | DELETE D | `--id` |
-| `document split` | POST K/document/split_by_file_ids | `--input` 传入 file_id_list。可选 doc_strategy、limit、patterns、with_filter |
-| `document import` | POST K/document/import | `--input` 传入 file_id_list。可选 doc_strategy |
+| `document split`（v2） | POST K/document/split | `--file PATH`，multipart 上传源文件 |
+| `document import`（v2） | POST K/document/split 后 PUT K/document/batch_create | `--file PATH`，分段后批量创建 |
+| `document split`（v3） | POST K/document/split_by_file_ids | `--file PATH`、`--file-id ID` 或 `--input`，可选 doc_strategy、limit、patterns、with_filter |
+| `document import`（v3） | POST K/document/import | `--file PATH`、`--file-id ID` 或 `--input`，JSON 可带 doc_strategy |
+| `document import --from-preview PATH` | PUT K/document/batch_create | 复用同一实例、版本、工作空间和知识库的普通文档分段结果 |
 | `document refresh` | PUT D/refresh | `--id`。可重复 `--state` 过滤段落任务状态，默认全部 |
 | `paragraph list` | GET D/paragraph/{page}/{page_size} | `--document-id`，分页参数同文档 |
 | `paragraph get` | GET P | `--document-id`、`--id` |
@@ -34,6 +49,24 @@
 
 全局参数放在资源命令前。`--input -` 从 stdin 读取 JSON 对象。未知的顶层字段会被拒绝，防止接口忽略字段却返回成功。
 字段的业务校验由服务端完成。此客户端只开放表中参数，避免误改其他资源配置。
+
+## 普通文档导入
+
+本地文件在两个版本上使用相同的命令。`document split` 只做预览，`document import` 才会创建文档。v2 通过一个 multipart 请求提交所有文件，v3 先逐个调用 `POST /oss/file` 再用文件 ID 请求分段或导入。上传和解析可能在服务端留下文件。批量导入前先查重。
+
+```bash
+python3 scripts/maxkb_knowledge.py --dry-run document import --file "手册.pdf" --file "说明.md"
+python3 scripts/maxkb_knowledge.py document import --file "手册.pdf" --file "说明.md"
+```
+
+要检查或自定义分段时，使用以下流程替代直接导入。`--limit` 指定长度，`--pattern` 可重复，`--with-filter` 和 `--no-with-filter` 控制清洗。预览文件含原文，请使用私有临时目录且避免覆盖已有文件。仅在确认导入后执行第二条命令，也可用 `--from-preview -` 从标准输入读取完整预览。
+
+```bash
+python3 scripts/maxkb_knowledge.py document split --file "手册.pdf" --limit 1024 --with-filter > preview.json
+python3 scripts/maxkb_knowledge.py document import --from-preview preview.json
+```
+
+脚本将预览中每个文档的 `content` 分段数组转换为 `paragraphs`，保留名称、可用的 `source_file_id` 和 v3 的 `doc_strategy`。分段为空或不完整时停止创建。遇到超时先查询目标，脚本不会重发写请求或改用另一版本的接口。
 
 ## 请求体示例
 
@@ -71,9 +104,9 @@
 `problem_list` 的元素使用 `{"content": "问题"}`，已有问题的更新需要保留其 `id`。
 不修改关联问题时省略该字段，修改前读取完整现有问题列表。
 
-### 导入文件用的 `import.json`
+### v3 导入文件用的 `import.json`
 
-把示例 UUID 替换为上传命令返回的 `file_id`。
+把示例 UUID 替换为上传命令返回的 `file_id`，传入 `document import --input import.json`。v2 无法凭临时文件 ID 分段或导入，请改用本地源文件或分段预览。
 
 ```json
 {"file_id_list": ["00000000-0000-0000-0000-000000000001"]}
@@ -86,6 +119,8 @@
 文件格式与大小以服务端解析能力和知识库设置为准。上传脚本会将文件读入内存。
 
 ## 独立图片
+
+以下功能仅支持 v3。v2 下脚本会在上传独立图片、查询图片列表、预览、导入及以图搜图前停止。
 
 在知识库路径 `K` 下，`GET K/document/image` 会将 `image` 当作文档 UUID，`POST` 也不能用于该路径。
 使用 `image list` 查询，使用 `image import --file-id FILE_ID` 导入。导入命令调用 `PUT K/document/image/batch_create`。
@@ -110,12 +145,12 @@ JPG、JPEG、PNG、WEBP、BMP 文件应有有效的图片内容。单张图片�
 
 ## 响应与处理状态
 
-服务端统一响应为 `{"code": 200, "message": "Success", "data": ...}`。脚本将成功数据包装为 `{"ok": true, "data": ...}`。
+服务端统一响应为 `{"code": 200, "message": "Success", "data": ...}`。除 `version` 命令外，业务请求成功时脚本返回 `ok`、`version` 和 `data` 三个字段。
 列表分页数据保留 `total/records/current/size`。不要假定每个创建接口返回同一种结构。按实际响应保存 ID。
 
 文本检索使用 `query_text`、`top_number`（默认 5）、`similarity`（默认 0）和 `search_mode`。
 模式为 `embedding`、`keywords`、`blend`。即使 HTTP 成功，空命中也不能证明内容已索引。
-以图搜图使用 `--image-file-id` 传入本用户可访问的图片文件 UUID，可重复传入最多 10 张，每张不超过 20 MiB。
+v3 以图搜图使用 `--image-file-id` 传入本用户可访问的图片文件 UUID，可重复传入最多 10 张，每张不超过 20 MiB。
 可与 `--query` 同时使用。图片检索要求模型支持图片向量，模式限 `embedding` 或 `blend`。
 
 文档 `status` 是按任务位置编码的字符串。当前向量任务 `TaskType.EMBEDDING = 1`，读取最后一位。

@@ -1,34 +1,23 @@
 #!/usr/bin/env python3
-"""Maintain MaxKB knowledge through its user-key API; Python standard library only."""
+"""Maintain a MaxKB v2 or v3 knowledge base with Python 3.10+."""
 
 import argparse
-from dataclasses import dataclass, field
-from http.client import HTTPException
 import json
 import math
-import mimetypes
 import os
 from pathlib import Path
 import re
 import sys
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.parse import urlsplit
 import uuid
+
+from adapters import LocalDocuments, batch_plan, v2, v3
+from client import FILE_ROUTES, IMAGE_EXTENSIONS, IMAGE_HELP, Client, Config, Plan, SkillError
 
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
-ENV_KEYS = {"MAXKB_API_BASE", "MAXKB_USER_API_KEY", "MAXKB_WORKSPACE_ID", "MAXKB_KNOWLEDGE_ID"}
-FILE_ROUTES = {
-    ("document", "split"): ("POST", "/document/split_by_file_ids"),
-    ("document", "import"): ("POST", "/document/import"),
-    ("image", "preview"): ("POST", "/document/image/preview"),
-    ("image", "import"): ("PUT", "/document/image/batch_create"),
-}
-IMAGE_HELP = (
-    "Use image import --file-id FILE_ID for standalone images. "
-    "Check image list first. Preview with image preview --file-id FILE_ID."
-)
+ENV_KEYS = {"MAXKB_API_BASE", "MAXKB_USER_API_KEY", "MAXKB_WORKSPACE_ID", "MAXKB_KNOWLEDGE_ID", "MAXKB_VERSION"}
+ADAPTERS = {"v2": v2, "v3": v3}
 FIELDS = {
     ("knowledge", "create"): (
         {"name", "folder_id", "embedding_model_id", "desc"},
@@ -46,33 +35,11 @@ FIELDS = {
 }
 
 
-class SkillError(Exception):
-    """An actionable configuration, input, transport, or API error."""
-
-
-@dataclass
-class Config:
-    api_base: str
-    api_key: str = field(repr=False)
-    workspace_id: str = ""
-    knowledge_id: str = ""
-    timeout: float = 60
-
-
-@dataclass
-class Plan:
-    method: str
-    path: str
-    payload: dict | None = None
-    query: dict = field(default_factory=dict)
-    upload: Path | None = None
-
-
 def load_config(args, env_path=None):
     values = {}
     path = env_path if env_path is not None else SKILL_DIR / ".env"
     if path.is_file():
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -100,8 +67,11 @@ def load_config(args, env_path=None):
         valid_url = False
     if not valid_url:
         raise SkillError("Set MAXKB_API_BASE to the admin API URL, e.g. https://maxkb.example/admin/api")
+    version = args.maxkb_version or values.get("MAXKB_VERSION", "auto").lower()
+    if version not in ("auto", *ADAPTERS):
+        raise SkillError("Set MAXKB_VERSION to auto, v2 or v3")
     key = values.get("MAXKB_USER_API_KEY", "")
-    if (key or not args.dry_run) and not re.fullmatch(r"user-[A-Za-z0-9._-]+", key):
+    if not args.dry_run and args.resource != "version" and not re.fullmatch(r"user-[A-Za-z0-9._-]+", key):
         raise SkillError("Set MAXKB_USER_API_KEY to a user- key; chat/application keys cannot maintain knowledge")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         raise SkillError("--timeout must be a finite positive number of seconds")
@@ -111,6 +81,7 @@ def load_config(args, env_path=None):
         args.workspace_id or values.get("MAXKB_WORKSPACE_ID", ""),
         args.knowledge_id or values.get("MAXKB_KNOWLEDGE_ID", ""),
         args.timeout,
+        version,
     )
 
 
@@ -132,17 +103,20 @@ def uploaded_file_ids(ids):
     return normalized
 
 
+def read_json(source):
+    try:
+        raw = sys.stdin.read() if source == "-" else Path(source).expanduser().read_text(encoding="utf-8-sig")
+        data = json.loads(raw)
+        json.dumps(data, allow_nan=False)
+        return data
+    except (ValueError, OSError) as exc:
+        raise SkillError("Expected a readable UTF-8 JSON file, or - for stdin, with finite JSON numbers") from exc
+
+
 def read_payload(args):
     if (args.resource, args.action) not in FIELDS:
         return None
-    if getattr(args, "file_id", None):
-        data = {"file_id_list": args.file_id}
-    else:
-        try:
-            raw = sys.stdin.read() if args.input == "-" else Path(args.input).expanduser().read_text(encoding="utf-8")
-            data = json.loads(raw)
-        except (ValueError, OSError) as exc:
-            raise SkillError("--input must be a readable UTF-8 JSON object file, or - for stdin") from exc
+    data = {"file_id_list": args.file_id} if getattr(args, "file_id", None) else read_json(args.input)
     if not isinstance(data, dict) or not data:
         raise SkillError("--input must contain a nonempty JSON object")
     allowed, required = FIELDS[(args.resource, args.action)]
@@ -152,22 +126,53 @@ def read_payload(args):
         raise SkillError(f"Required fields: {', '.join(sorted(required))}")
     if "file_id_list" in data:
         data["file_id_list"] = uploaded_file_ids(data["file_id_list"])
-    # Reject NaN/Infinity before sending requests (the JSON decoder otherwise accepts them).
-    try:
-        json.dumps(data, allow_nan=False)
-    except ValueError as exc:
-        raise SkillError("JSON numbers must be finite") from exc
     return data
+
+
+def local_file(value):
+    path = Path(value).expanduser().resolve()
+    if not path.is_file():
+        raise SkillError("Upload path must be a readable file")
+    return path
+
+
+def document_input(args, config, root):
+    if getattr(args, "from_preview", None):
+        preview = read_json(args.from_preview)
+        if not isinstance(preview, dict) or preview.get("ok") is not True:
+            raise SkillError("Use the JSON output of document split with --from-preview")
+        if preview.get("workspace_id") != config.workspace_id or preview.get("knowledge_id") != config.knowledge_id:
+            raise SkillError("Preview workspace or knowledge ID does not match the target")
+        if preview.get("api_base") != config.api_base or preview.get("version") not in tuple(ADAPTERS):
+            raise SkillError("Expected a split preview from this MaxKB instance with a known version")
+        return batch_plan(root, preview.get("data"), preview["version"])
+
+    options = {}
+    if args.action == "split":
+        options = {k: v for k, v in vars(args).items() if k in ("limit", "patterns", "with_filter") and v is not None}
+        if options and not args.file:
+            raise SkillError("Split options require --file. For --input include these fields in the JSON.")
+        if args.limit is not None and args.limit <= 0:
+            raise SkillError("--limit must be positive")
+    if args.file:
+        paths = tuple(local_file(value) for value in args.file)
+        if len(set(paths)) != len(paths):
+            raise SkillError("Duplicate source files")
+        if any(p.suffix.lower() in IMAGE_EXTENSIONS for p in paths):
+            raise SkillError("Standalone images require MaxKB v3. Use file upload and image import --file-id.")
+        return LocalDocuments(root, args.action, paths, options)
+    method, suffix = FILE_ROUTES[("document", args.action)]
+    return Plan(method, root + suffix, read_payload(args))
 
 
 def make_plan(args, config):
     if args.resource == "file":
-        path = Path(args.path).expanduser().resolve()
-        if not path.is_file():
-            raise SkillError("Upload path must be a readable file")
-        return Plan("POST", "/oss/file", upload=path)
+        return Plan("POST", "/oss/file", files=(local_file(args.path),))
     workspace = f"/workspace/{resource_id(config.workspace_id, '--workspace-id or MAXKB_WORKSPACE_ID')}"
     root = workspace + "/knowledge"
+    if args.resource == "document" and args.action in ("split", "import"):
+        root += "/" + resource_id(config.knowledge_id, "--knowledge-id or MAXKB_KNOWLEDGE_ID")
+        return document_input(args, config, root)
     payload = read_payload(args)
     if args.resource == "knowledge":
         if args.action == "list":
@@ -232,114 +237,17 @@ def model_summaries(data):
     return result
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # A redirected request must never forward a user key or silently change a write's method.
-        return None
-
-
-def multipart(path):
-    boundary = "maxkb-" + uuid.uuid4().hex
-    filename = path.name.replace('"', "_").replace("\\", "_").replace("\r", "_").replace("\n", "_")
-    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    prefix = (
-        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-        f"Content-Type: {mime}\r\n\r\n"
-    ).encode("utf-8")
-    return prefix + path.read_bytes() + f"\r\n--{boundary}--\r\n".encode(), f"multipart/form-data; boundary={boundary}"
-
-
-class Client:
-    def __init__(self, config):
-        self.config = config
-        self.opener = build_opener(NoRedirect())
-
-    def url(self, plan):
-        url = self.config.api_base + plan.path
-        return url + ("?" + urlencode(plan.query) if plan.query else "")
-
-    def execute(self, plan):
-        # Hand-built plans can otherwise send the same uploaded files to guessed endpoints.
-        route = re.fullmatch(r"/workspace/[^/]+/knowledge/[^/]+(/.*)", plan.path)
-        if route:
-            suffix = route[1].rstrip("/")
-            if suffix in {"/image", "/document/image"} or suffix.startswith("/image/"):
-                raise SkillError(IMAGE_HELP)
-            if isinstance(plan.payload, dict) and "file_id_list" in plan.payload:
-                if (plan.method, suffix) not in FILE_ROUTES.values():
-                    raise SkillError(f"Unsupported file import request. {IMAGE_HELP}")
-        headers = {"Authorization": f"Bearer {self.config.api_key}", "Accept": "application/json"}
-        body = None
-        if plan.upload is not None:
-            body, headers["Content-Type"] = multipart(plan.upload)
-        elif plan.payload is not None:
-            body = json.dumps(plan.payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        request = Request(self.url(plan), data=body, headers=headers, method=plan.method)
-        try:
-            with self.opener.open(request, timeout=self.config.timeout) as response:
-                raw = response.read()
-        except HTTPError as exc:
-            with exc:
-                try:
-                    error_body = exc.read()
-                except (HTTPException, OSError):
-                    error_body = b""
-            message = ""
-            try:
-                error = json.loads(error_body)
-                if isinstance(error, dict):
-                    message = str(error.get("message", ""))[:1500]
-            except (ValueError, UnicodeError):
-                pass
-            if 300 <= exc.code < 400:
-                message = "Redirect refused; set MAXKB_API_BASE to the final admin API address"
-            raise SkillError(
-                f"HTTP {exc.code}: {message or 'Request failed'}; verify state before retrying writes"
-            ) from exc
-        except (URLError, OSError, HTTPException) as exc:
-            raise SkillError(
-                "Network request failed; no automatic retry. A write may have completed; query its state first"
-            ) from exc
-        try:
-            result = json.loads(raw)
-        except (ValueError, UnicodeError) as exc:
-            raise SkillError(
-                "Expected JSON from the admin API; verify API address and write state before retrying"
-            ) from exc
-        if not isinstance(result, dict) or "code" not in result:
-            raise SkillError("Unexpected API envelope; expected code/message/data. Verify write state before retrying")
-        if result["code"] != 200:
-            raise SkillError(f"MaxKB code {result['code']}: {str(result.get('message', 'Request failed'))[:1500]}")
-        if "data" not in result:
-            raise SkillError("API returned no data field; verify write state before retrying")
-        data = result["data"]
-        if plan.upload is not None:
-            match = re.fullmatch(r"\./oss/file/([0-9a-fA-F-]{36})", data or "") if isinstance(data, str) else None
-            try:
-                file_id = str(uuid.UUID(match[1])) if match else None
-            except ValueError:
-                file_id = None
-            if not file_id:
-                raise SkillError(
-                    "Upload succeeded but its file ID could not be parsed; do not automatically upload again"
-                )
-            data = {"file_id": file_id, "file_url": data}
-            if plan.upload.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}:
-                data["image_commands"] = {
-                    "preview": f"image preview --file-id {file_id}",
-                    "import": f"image import --file-id {file_id}",
-                }
-        return data
-
-
 def parser():
     root = argparse.ArgumentParser(description=__doc__, epilog=IMAGE_HELP)
+    root.add_argument(
+        "--maxkb-version", "--version", choices=["auto", *ADAPTERS], help="Override MAXKB_VERSION (default auto)"
+    )
     root.add_argument("--workspace-id", help="Overrides MAXKB_WORKSPACE_ID")
     root.add_argument("--knowledge-id", help="Overrides MAXKB_KNOWLEDGE_ID")
     root.add_argument("--timeout", type=float, default=60, help="Request timeout in seconds (default: 60)")
     root.add_argument("--dry-run", action="store_true", help="Print request plan without making network calls")
     groups = root.add_subparsers(dest="resource", required=True)
+    groups.add_parser("version", help="Show the selected API version. Auto reads GET /profile without sending a key.")
     actions = {
         "knowledge": ["list", "get", "create", "update", "delete", "models", "hit-test"],
         "document": ["list", "get", "create", "update", "delete", "split", "import", "refresh"],
@@ -352,10 +260,22 @@ def parser():
         verbs = group.add_subparsers(dest="action", required=True)
         for name in names:
             command = verbs.add_parser(name)
-            if resource == "image" and name in {"preview", "import"}:
+            if (resource, name) in FILE_ROUTES:
                 source = command.add_mutually_exclusive_group(required=True)
-                source.add_argument("--file-id", action="append", help="Uploaded image UUID (repeat for a batch)")
+                source.add_argument("--file-id", action="append", help="Uploaded file UUID on v3 (repeat for a batch)")
                 source.add_argument("--input", help="JSON object file, or - for stdin")
+                if resource == "document":
+                    source.add_argument("--file", action="append", help="Local document path on v2 or v3 (repeatable)")
+                    if name == "import":
+                        source.add_argument(
+                            "--from-preview", help="Use the saved JSON output of document split, or - for stdin"
+                        )
+                    else:
+                        command.add_argument("--limit", type=int, help="Split length for --file")
+                        command.add_argument(
+                            "--pattern", dest="patterns", action="append", help="Split pattern (repeatable)"
+                        )
+                        command.add_argument("--with-filter", action=argparse.BooleanOptionalAction, default=None)
             elif (resource, name) in FIELDS:
                 command.add_argument("--input", required=True, help="JSON object file, or - for stdin")
             if resource == "paragraph":
@@ -392,22 +312,65 @@ def emit(value, key="", stream=None):
     print(output, file=stream or sys.stdout)
 
 
+def dry_run(client, plan, version):
+    # Never probe a server during a dry run, even when the default is auto.
+    result = {"dry_run": True, "version": version}
+    if isinstance(plan, LocalDocuments):
+        if version == "auto":
+            result["variants"] = {name: adapter.documents(client, plan, True) for name, adapter in ADAPTERS.items()}
+        else:
+            result["steps"] = ADAPTERS[version].documents(client, plan, True)
+    else:
+        if plan.requires_version:
+            result["requires_version"] = plan.requires_version
+        elif version == "auto" and v2.unsupported_reason(plan):
+            result["requires_version"] = "v3"
+        result.update(client.describe(plan))
+    return result
+
+
+def run(args, config, client):
+    if args.resource == "version":
+        if args.dry_run:
+            result = {"dry_run": True, "version": config.version}
+            if config.version == "auto":
+                result.update(client.describe(Plan("GET", "/profile")))
+            return result
+        version = client.resolve_version()
+        return {
+            "ok": True,
+            "data": {"version": version, "source": "profile" if config.version == "auto" else "override"},
+        }
+
+    plan = make_plan(args, config)
+    version = config.version if args.dry_run else client.resolve_version()
+    if isinstance(plan, Plan):
+        if plan.requires_version and version not in ("auto", plan.requires_version):
+            raise SkillError(
+                f"Preview requires MaxKB {plan.requires_version}, selected {version}. Nothing was imported."
+            )
+        if version == "v2":
+            v2.validate(plan)
+    if args.dry_run:
+        return dry_run(client, plan, version)
+    if isinstance(plan, LocalDocuments):
+        data = ADAPTERS[version].documents(client, plan, False)
+    else:
+        data = client.execute(plan)
+    if args.resource == "knowledge" and args.action == "models":
+        data = model_summaries(data)
+    result = {"ok": True, "version": version, "data": data}
+    if args.resource == "document" and args.action == "split":
+        result.update(api_base=config.api_base, workspace_id=config.workspace_id, knowledge_id=config.knowledge_id)
+    return result
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     config = None
     try:
         config = load_config(args)
-        plan = make_plan(args, config)
-        client = Client(config)
-        if args.dry_run:
-            result = {"dry_run": True, "method": plan.method, "url": client.url(plan), "body": plan.payload}
-            if plan.upload:
-                result["upload"] = {"path": str(plan.upload), "size": plan.upload.stat().st_size}
-        else:
-            data = client.execute(plan)
-            if args.resource == "knowledge" and args.action == "models":
-                data = model_summaries(data)
-            result = {"ok": True, "data": data}
+        result = run(args, config, Client(config))
         emit(result, config.api_key)
         return 0
     except (SkillError, OSError, UnicodeError) as exc:

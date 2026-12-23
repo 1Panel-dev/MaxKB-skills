@@ -5,7 +5,7 @@
 | 技能 | 适合的任务 | 运行环境 |
 | --- | --- | --- |
 | [maxkb-agents](skills/maxkb-agents/SKILL.md) | 列出已发布的智能体，按名称对话，或让宿主选出合适的智能体 | Python 3.7+，MaxKB 管理 API 和匿名对话接口 |
-| [maxkb-knowledge-maintenance](skills/maxkb-knowledge-maintenance/SKILL.md) | 导入图片和文档、维护知识库与段落、重试失败的向量任务、验证检索 | Python 3.10+，支持 User Key 的 MaxKB 管理端 |
+| [maxkb-knowledge-maintenance](skills/maxkb-knowledge-maintenance/SKILL.md) | 自动识别 v2 和 v3，导入文档、维护知识库与段落、重试向量任务、验证检索。v3 支持独立图片 | Python 3.10+，支持 User Key 的 MaxKB 管理端 |
 
 ## 安装
 
@@ -59,16 +59,19 @@ python3 scripts/main.py -- "如何修改发票抬头？" "客服助手"
 
 [知识库配置模板](skills/maxkb-knowledge-maintenance/.env.example) 使用完整管理 API 地址 `MAXKB_API_BASE` 和 `user-` 开头的 `MAXKB_USER_API_KEY`。
 填写 `MAXKB_WORKSPACE_ID` 及可选的默认库 `MAXKB_KNOWLEDGE_ID` 后，可从仓库根目录进入该技能执行下面的命令。
+旧配置无需改动。默认 `MAXKB_VERSION=auto` 通过只读的 `GET /profile` 识别 v2 或 v3。无法识别时在写入前停止。已确认服务端版本的用户可设置 `MAXKB_VERSION=v2` 或 `MAXKB_VERSION=v3`，也可用 `--maxkb-version v2` 临时指定。
 
 ```bash
 cd skills/maxkb-knowledge-maintenance
+python3 scripts/maxkb_knowledge.py version
 python3 scripts/maxkb_knowledge.py knowledge list
 python3 scripts/maxkb_knowledge.py knowledge get
-python3 scripts/maxkb_knowledge.py image list --name "示例.png"
+python3 scripts/maxkb_knowledge.py document list --name "手册.pdf"
 ```
 
 指定其他库时，将 `--knowledge-id ID` 放在资源名之前。可加 `--dry-run` 检查计划，不联网、不需要密钥。
-已上传图片用 `image import --file-id FILE_ID`，普通文档用 `document import --input import.json`。
+两个版本均可用 `document import --file "手册.pdf"` 导入本地文档。v2 先分段再批量创建，v3 上传后按文件 ID 导入。
+v3 仍支持 `document import --input import.json` 和 `image import --file-id FILE_ID`。v2 不支持独立图片、以图搜图以及直接用临时文件 ID 导入文档。
 详细命令、数据格式和处理状态见[管理 API 参考](skills/maxkb-knowledge-maintenance/references/api.md)。
 
 ## 维护和测试

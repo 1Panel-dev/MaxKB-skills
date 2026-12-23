@@ -22,13 +22,15 @@ SCRIPT = (
 SPEC = importlib.util.spec_from_file_location("maxkb_knowledge", SCRIPT)
 skill = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = skill
-SPEC.loader.exec_module(skill)
+with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+    SPEC.loader.exec_module(skill)
+    import client as transport
 
 TEST_KEY = "user-unit-test-key"
 FILE_ID = "00000000-0000-0000-0000-000000000001"
 
 
-class KnowledgeSkillTests(unittest.TestCase):
+class SkillCase(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -43,7 +45,7 @@ class KnowledgeSkillTests(unittest.TestCase):
         for context in (
             patch.object(skill, "SKILL_DIR", self.directory),
             patch.dict(os.environ, self.env, clear=True),
-            patch.object(skill, "build_opener", return_value=self.opener),
+            patch.object(transport, "build_opener", return_value=self.opener),
         ):
             context.start()
             self.addCleanup(context.stop)
@@ -61,6 +63,12 @@ class KnowledgeSkillTests(unittest.TestCase):
 
     def requested(self):
         return self.opener.open.call_args.args[0]
+
+
+class KnowledgeSkillTests(SkillCase):
+    def setUp(self):
+        super().setUp()
+        os.environ["MAXKB_VERSION"] = "v3"
 
     def test_environment_overrides_skill_env_and_cli_overrides_defaults(self):
         (self.directory / ".env").write_text(
@@ -363,7 +371,7 @@ class KnowledgeSkillTests(unittest.TestCase):
         self.opener.open.assert_called_once()
 
     def test_redirect_is_refused_without_second_request(self):
-        handler = skill.NoRedirect()
+        handler = transport.NoRedirect()
         self.assertIsNone(handler.redirect_request(None, None, 302, "Found", {}, "https://other.example"))
         error = HTTPError("https://maxkb.example", 302, "Found", {"Location": "https://other.example"}, io.BytesIO())
         code, _, stderr = self.invoke(["knowledge", "list"], error=error)
@@ -385,6 +393,305 @@ class KnowledgeSkillTests(unittest.TestCase):
                 code, output, error = self.invoke(["knowledge", "list"], raw=raw)
                 self.assertEqual((code, output), (1, ""))
                 self.assertFalse(json.loads(error)["ok"])
+
+
+def success(data):
+    return io.BytesIO(json.dumps({"code": 200, "data": data}).encode())
+
+
+V2 = {"version": "v2.10.11-lts (build at 2026-01-01, commit: abc)"}
+V3 = {"version": "v3.0.1-dev (build at 2026-12-23, commit: def)"}
+PARAGRAPHS = [{"title": "登录", "content": "请登录", "problem_list": [{"content": "如何登录"}]}]
+PREVIEW = [{"name": "手册.pdf", "source_file_id": FILE_ID, "content": PARAGRAPHS}]
+BATCH = [{"name": "手册.pdf", "source_file_id": FILE_ID, "paragraphs": PARAGRAPHS}]
+
+
+class VersionTests(SkillCase):
+    def setUp(self):
+        super().setUp()
+        self.file = self.directory / "手册.pdf"
+        self.file.write_bytes(b"%PDF-1.4\r\n\xff\x00")
+        self.local = ["--file", str(self.file)]
+        self.base = self.env["MAXKB_API_BASE"].rstrip("/")
+        self.root = self.base + "/workspace/workspace-1/knowledge/knowledge-1"
+
+    def run_steps(self, args, *replies, stdin=""):
+        streams = [r if isinstance(r, (BaseException, io.BytesIO)) else success(r) for r in replies]
+        code, out, err = self.invoke(args, error=streams, stdin=stdin)
+        self.assertNotIn(TEST_KEY, out + err)
+        return code, json.loads(out or err)
+
+    @property
+    def requests(self):
+        return [call.args[0] for call in self.opener.open.call_args_list]
+
+    def test_auto_profile_formats_prefix_and_auth(self):
+        os.environ.pop("MAXKB_USER_API_KEY")
+        for raw, version in [
+            (V2["version"], "v2"),
+            (V3["version"], "v3"),
+            ("2.9.2", "v2"),
+            ("V3.0.0", "v3"),
+            ("v3", "v3"),
+            ("  v2.8.1+ee  ", "v2"),
+        ]:
+            with self.subTest(raw=raw):
+                code, out = self.run_steps(["version"], {"version": raw, "rsa": "not-for-output"})
+                self.assertEqual((code, out), (0, {"ok": True, "data": {"version": version, "source": "profile"}}))
+                self.opener.open.assert_called_once()
+                self.assertEqual(self.requested().full_url, self.base + "/profile")
+                self.assertEqual(self.requested().method, "GET")
+                self.assertIsNone(self.requested().get_header("Authorization"))
+
+    def test_version_check_does_not_require_valid_credentials(self):
+        os.environ["MAXKB_USER_API_KEY"] = "not-yet-configured"
+        code, result = self.run_steps(["version"], V2)
+        self.assertEqual((code, result["data"]["version"]), (0, "v2"))
+        self.assertIsNone(self.requested().get_header("Authorization"))
+
+    def test_version_precedence_file_environment_and_cli(self):
+        (self.directory / ".env").write_text("MAXKB_VERSION=v2\n", encoding="utf-8-sig")
+        code, out = self.run_steps(["image", "list"])
+        self.assertEqual(code, 1)
+        self.assertIn("v2", out["error"])
+        self.opener.open.assert_not_called()
+        os.environ["MAXKB_VERSION"] = "v3"
+        code, out = self.run_steps(["image", "list"], {"total": 0, "records": []})
+        self.assertEqual((code, out["version"]), (0, "v3"))
+        self.assertEqual(len(self.requests), 1)
+        code, out = self.run_steps(["--maxkb-version", "v2", "version"])
+        self.assertEqual(out["data"], {"version": "v2", "source": "override"})
+        self.opener.open.assert_not_called()
+        code, out = self.run_steps(["--version", "auto", "version"], V2)
+        self.assertEqual(out["data"]["version"], "v2")
+        os.environ["MAXKB_VERSION"] = "dev"
+        code, out = self.run_steps(["knowledge", "list"])
+        self.assertEqual(code, 1)
+        self.assertIn("MAXKB_VERSION", out["error"])
+        self.opener.open.assert_not_called()
+
+    def test_bad_or_unknown_profile_never_sends_the_original_request(self):
+        for response in [
+            None,
+            {},
+            {"version": None},
+            {"version": "v20.1"},
+            {"version": "v4.0.0"},
+            {"version": "dev"},
+            {"version": 2},
+            URLError("offline"),
+            io.BytesIO(b"<html>"),
+            HTTPError(self.base, 403, "no", {}, io.BytesIO(b"private")),
+        ]:
+            with self.subTest(response=response):
+                code, out = self.run_steps(["document", "import", *self.local], response)
+                self.assertEqual(code, 1)
+                self.assertIn("MAXKB_VERSION", out["error"])
+                self.assertNotIn("private", out["error"])
+                self.assertEqual([(r.method, r.full_url) for r in self.requests], [("GET", self.base + "/profile")])
+
+    def test_shared_operations_authenticate_only_the_actual_request(self):
+        for profile in [V2, V3]:
+            for command, method, suffix in [
+                (["knowledge", "get"], "GET", ""),
+                (["document", "list"], "GET", "/document/1/50"),
+                (["paragraph", "list", "--document-id", "d1"], "GET", "/document/d1/paragraph/1/50"),
+                (["document", "refresh", "--id", "d1", "--state", "3"], "PUT", "/document/d1/refresh"),
+                (["knowledge", "hit-test", "--query", "说明"], "POST", "/hit_test"),
+            ]:
+                with self.subTest(profile=profile, command=command):
+                    code, out = self.run_steps(command, profile, [])
+                    self.assertEqual((code, out["version"]), (0, profile["version"][:2]))
+                    probe, actual = self.requests
+                    self.assertIsNone(probe.get_header("Authorization"))
+                    self.assertEqual(actual.get_header("Authorization"), "Bearer " + TEST_KEY)
+                    self.assertEqual((actual.method, actual.full_url), (method, self.root + suffix))
+
+    def test_v2_rejects_v3_features_before_reading_or_writing_wrong_resources(self):
+        image = self.directory / "pic.PNG"
+        image.write_bytes(b"picture")
+        for argv in (
+            ["image", "list"],
+            ["image", "preview", "--file-id", FILE_ID],
+            ["image", "import", "--file-id", FILE_ID],
+            ["file", "upload", str(image)],
+            ["knowledge", "hit-test", "--query", "anything", "--image-file-id", FILE_ID],
+            ["document", "split", "--file-id", FILE_ID],
+            ["document", "import", "--input", "-"],
+            ["document", "create", "--input", "-"],
+        ):
+            body = {"name": "manual", "doc_strategy": {}} if "create" in argv else {"file_id_list": [FILE_ID]}
+            with self.subTest(argv=argv):
+                code, out = self.run_steps(argv, V2, stdin=json.dumps(body))
+                self.assertEqual(code, 1)
+                self.assertIn("v2", out["error"])
+                self.opener.open.assert_called_once()
+                self.assertEqual(self.requested().full_url, self.base + "/profile")
+
+    def test_v2_split_multipart_multiple_files_fields_and_binary_integrity(self):
+        other = self.directory / "second.docx"
+        other.write_bytes(b"PK\x03\x04")
+        code, out = self.run_steps(
+            [
+                "document",
+                "split",
+                *self.local,
+                "--file",
+                str(other),
+                "--limit",
+                "512",
+                "--pattern",
+                "甲",
+                "--pattern",
+                "乙",
+                "--no-with-filter",
+            ],
+            V2,
+            PREVIEW,
+        )
+        self.assertEqual((code, out["data"]), (0, PREVIEW))
+        self.assertEqual(len(self.requests), 2)
+        req = self.requested()
+        self.assertEqual((req.method, req.full_url), ("POST", self.root + "/document/split"))
+        multipart = BytesParser(policy=policy.default).parsebytes(
+            f"Content-Type: {req.get_header('Content-type')}\r\n\r\n".encode() + req.data
+        )
+        parts = [
+            (p.get_param("name", header="content-disposition"), p.get_filename(), p.get_payload(decode=True))
+            for p in multipart.iter_parts()
+        ]
+        self.assertEqual([p[2] for p in parts if p[0] == "patterns"], ["甲".encode(), "乙".encode()])
+        self.assertIn(("limit", None, b"512"), parts)
+        self.assertIn(("with_filter", None, b"false"), parts)
+        self.assertIn(("file", self.file.name, self.file.read_bytes()), parts)
+        self.assertIn(("file", other.name, other.read_bytes()), parts)
+
+    def test_v2_import_validates_and_converts_each_split_before_one_batch(self):
+        second = {"name": "sheet2", "content": [{"content": "第二页"}], "metadata": "not forwarded"}
+        code, out = self.run_steps(
+            ["document", "import", *self.local], V2, PREVIEW + [second], [{"id": "doc1"}, {"id": "doc2"}]
+        )
+        self.assertEqual((code, out["data"][1]["id"]), (0, "doc2"))
+        _, split, create = self.requests
+        self.assertEqual((split.method, split.full_url), ("POST", self.root + "/document/split"))
+        self.assertEqual((create.method, create.full_url), ("PUT", self.root + "/document/batch_create"))
+        self.assertEqual(json.loads(create.data), BATCH + [{"name": "sheet2", "paragraphs": second["content"]}])
+
+    def test_v2_bad_split_never_creates_an_empty_or_partial_batch(self):
+        for data in [
+            None,
+            [],
+            {},
+            [{}],
+            PREVIEW + [{"name": "bad", "content": []}],
+            [{"name": "bad", "content": [{"content": " "}]}],
+            [dict(PREVIEW[0], source_file_id="../bad")],
+        ]:
+            with self.subTest(data=data):
+                code, out = self.run_steps(["document", "import", *self.local], V2, data)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(self.requests), 2)
+                self.assertTrue(self.requested().full_url.endswith("/document/split"))
+
+    def test_v3_local_import_and_preview_use_one_upload_per_input(self):
+        second = self.directory / "second.docx"
+        second.write_bytes(b"PK")
+        other = "00000000-0000-0000-0000-000000000002"
+        for verb, path in (("split", "split_by_file_ids"), ("import", "import")):
+            options = ["--with-filter", "--limit", "512", "--pattern", "keyword"] if verb == "split" else []
+            code, out = self.run_steps(
+                ["document", verb, *self.local, "--file", str(second), *options],
+                V3,
+                "./oss/file/" + FILE_ID,
+                "./oss/file/" + other,
+                PREVIEW,
+            )
+            self.assertEqual((code, out["version"]), (0, "v3"))
+            _, first, second_request, final = self.requests
+            for req in (first, second_request):
+                self.assertEqual((req.method, req.full_url), ("POST", self.base + "/oss/file"))
+            self.assertEqual((final.method, final.full_url), ("POST", self.root + "/document/" + path))
+            body = {"file_id_list": [FILE_ID, other]}
+            if options:
+                body.update(with_filter=True, limit=512, patterns=["keyword"])
+            self.assertEqual(json.loads(final.data), body)
+
+    def test_preview_is_reusable_without_upload_and_tied_to_target(self):
+        for profile in (V2, V3):
+            replies = [profile, PREVIEW] if profile == V2 else [profile, "./oss/file/" + FILE_ID, PREVIEW]
+            code, preview = self.run_steps(["document", "split", *self.local], *replies)
+            self.assertEqual(code, 0)
+            args = ["document", "import", "--from-preview", "-"]
+            code, out = self.run_steps(args, profile, [{"id": "doc"}], stdin=json.dumps(preview))
+            self.assertEqual((code, out["data"]), (0, [{"id": "doc"}]))
+            self.assertEqual(len(self.requests), 2)
+            self.assertEqual(json.loads(self.requested().data), BATCH)
+            self.assertEqual(self.requested().full_url, self.root + "/document/batch_create")
+            code, _ = self.run_steps(["--knowledge-id", "other", *args], stdin=json.dumps(preview))
+            self.assertEqual(code, 1)
+            self.opener.open.assert_not_called()
+
+    def test_preview_preserves_v3_strategy_and_never_crosses_instances_or_versions(self):
+        strategy = {"split": {"limit": 1024, "auto_clean": True}}
+        split = [dict(PREVIEW[0], doc_strategy=strategy)]
+        code, preview = self.run_steps(["document", "split", "--file-id", FILE_ID], V3, split)
+        self.assertEqual(code, 0)
+        args = ["document", "import", "--from-preview", "-"]
+        code, _ = self.run_steps(args, V3, [{"id": "d1"}], stdin=json.dumps(preview))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(self.requested().data), [dict(BATCH[0], doc_strategy=strategy)])
+        code, _ = self.run_steps(args, V2, stdin=json.dumps(preview))
+        self.assertEqual(code, 1)
+        self.opener.open.assert_called_once()
+        self.assertEqual(self.requested().full_url, self.base + "/profile")
+        code, _ = self.run_steps(args, stdin=json.dumps(dict(preview, api_base="https://other.example/api")))
+        self.assertEqual(code, 1)
+        self.opener.open.assert_not_called()
+        for version in ("v2", [], "v4"):
+            with self.subTest(version=version):
+                code, _ = self.run_steps(args, stdin=json.dumps(dict(preview, version=version)))
+                self.assertEqual(code, 1)
+                self.opener.open.assert_not_called()
+
+    def test_dry_run_remains_offline_and_displays_both_local_flows(self):
+        os.environ.pop("MAXKB_USER_API_KEY")
+        code, result = self.run_steps(["--dry-run", "document", "import", *self.local])
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [item["url"] for item in result["variants"]["v2"]],
+            [self.root + "/document/split", self.root + "/document/batch_create"],
+        )
+        self.assertEqual(
+            [item["url"] for item in result["variants"]["v3"]],
+            [self.base + "/oss/file", self.root + "/document/import"],
+        )
+        self.opener.open.assert_not_called()
+        code, plan = self.run_steps(["--dry-run", "image", "list"])
+        self.assertEqual(plan["requires_version"], "v3")
+        self.opener.open.assert_not_called()
+        code, _ = self.run_steps(["--maxkb-version", "v2", "--dry-run", "image", "list"])
+        self.assertEqual(code, 1)
+        self.opener.open.assert_not_called()
+
+    def test_failed_writes_never_fall_back_or_repeat(self):
+        for profile, source in [(V2, PREVIEW), (V3, "./oss/file/" + FILE_ID)]:
+            code, out = self.run_steps(["document", "import", *self.local], profile, source, TimeoutError())
+            self.assertEqual(code, 1)
+            self.assertEqual(len(self.requests), 3)
+            self.assertIn("may have completed", out["error"])
+            if profile == V3:
+                self.assertIn(FILE_ID, out["error"])
+
+    def test_invalid_local_inputs_are_rejected_before_profile_request(self):
+        for cmd in [
+            ["document", "import", *self.local, *self.local],
+            ["document", "split", *self.local, "--limit", "0"],
+            ["document", "split", "--file-id", FILE_ID, "--pattern", "unused"],
+            ["document", "import", "--file", str(self.directory / "missing")],
+        ]:
+            code, _ = self.run_steps(cmd)
+            self.assertEqual(code, 1)
+            self.opener.open.assert_not_called()
 
 
 if __name__ == "__main__":
