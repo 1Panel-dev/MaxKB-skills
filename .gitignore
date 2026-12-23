@@ -1,3 +1,12 @@
 .vscode/
-.env
 .idea/
+.DS_Store
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+/dist/
